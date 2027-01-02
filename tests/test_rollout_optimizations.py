@@ -43,6 +43,8 @@ class TestRolloutOptimizationsCPU(unittest.TestCase):
             fake_nn.functional = fake_nn_f
             fake_torch.nn = fake_nn
             fake_fast_dsa = types.ModuleType("megatron_kl0.kernels.fast_dsa")
+            fake_fast_kda_conv = types.ModuleType("megatron_kl0.kernels.fast_kda_conv")
+            fake_fast_kda_conv.can_use_fused_kda_conv_w4 = lambda *a, **kw: False
             fake_dsa_cache = types.ModuleType("megatron_kl0.rollout.cache.dsa_cache")
             fake_bv2 = types.ModuleType("megatron_kl0.rollout.cache.batched_cache_v2")
             fake_bv2.BatchedDualRolloutV2 = None
@@ -56,6 +58,7 @@ class TestRolloutOptimizationsCPU(unittest.TestCase):
                 "torch.nn": fake_nn,
                 "torch.nn.functional": fake_nn_f,
                 "megatron_kl0.kernels.fast_dsa": fake_fast_dsa,
+                "megatron_kl0.kernels.fast_kda_conv": fake_fast_kda_conv,
                 "megatron_kl0.rollout.cache.dsa_cache": fake_dsa_cache,
                 "megatron_kl0.rollout.cache.batched_cache_v2": fake_bv2,
                 "megatron_kl0.rollout.cache.kda_cache": fake_kda_cache,
@@ -186,6 +189,115 @@ class TestRolloutOptimizationsCPU(unittest.TestCase):
                 self.assertFalse(
                     gd._can_direct_deepep_stream(_make_mlp(cm=types.SimpleNamespace(group=object())))
                 )
+        finally:
+            if stub_mods:
+                if saved_gd is not None:
+                    sys.modules["megatron_kl0.rollout.graph_decode"] = saved_gd
+                else:
+                    sys.modules.pop("megatron_kl0.rollout.graph_decode", None)
+
+    def test_can_fast_decode_router_guards_and_empty_rank_fastpath_cpu(self):
+        from megatron_kl0.integrations.glm5 import LayerLayout, plan_piecewise_segments
+
+        stub_mods = self._import_graph_decode_with_stubs()
+        saved_gd = sys.modules.pop("megatron_kl0.rollout.graph_decode", None) if stub_mods else None
+        fake_moe_utils = types.ModuleType("megatron.core.transformer.moe.moe_utils")
+        fake_moe_utils.topk_routing_with_score_function = lambda *a, **kw: (None, None)
+        fake_moe_pkg = types.ModuleType("megatron.core.transformer.moe")
+        fake_moe_pkg.moe_utils = fake_moe_utils
+        extra_mods = {
+            **stub_mods,
+            "megatron": types.ModuleType("megatron"),
+            "megatron.core": types.ModuleType("megatron.core"),
+            "megatron.core.transformer": types.ModuleType("megatron.core.transformer"),
+            "megatron.core.transformer.moe": fake_moe_pkg,
+            "megatron.core.transformer.moe.moe_utils": fake_moe_utils,
+        }
+        try:
+            with patch.dict(sys.modules, extra_mods):
+                from megatron_kl0.rollout import graph_decode as gd
+
+                class TopKRouter:
+                    def __init__(self, **kw):
+                        self.topk = kw.get("topk", 8)
+                        self.num_experts = kw.get("num_experts", 288)
+                        self.capacity_factor = kw.get("capacity_factor", None)
+                        self.enable_expert_tensor_parallelism = kw.get("etp", False)
+                        self.input_jitter = kw.get("jitter", None)
+                        self.config = types.SimpleNamespace(
+                            moe_expert_capacity_factor=kw.get("cfg_cap", None),
+                            moe_router_padding_for_quantization=kw.get("pad_quant", False),
+                            moe_router_fusion=kw.get("fusion", False),
+                            moe_router_force_load_balancing=kw.get("force_lb", False),
+                            moe_router_score_function=kw.get("score_fn", "sigmoid"),
+                        )
+
+                    def gating(self, x):
+                        return x
+
+                def _make_mlp(router=None, cm_topk=8, cm_experts=288):
+                    cm = types.SimpleNamespace(router_topk=cm_topk, num_experts=cm_experts)
+                    return types.SimpleNamespace(
+                        router=router if router is not None else TopKRouter(),
+                        token_dispatcher=types.SimpleNamespace(_comm_manager=cm),
+                    )
+
+                self.assertTrue(gd._can_fast_decode_router(_make_mlp()))
+                self.assertFalse(gd._can_fast_decode_router(_make_mlp(router=TopKRouter(capacity_factor=1.5))))
+                self.assertFalse(gd._can_fast_decode_router(_make_mlp(router=TopKRouter(fusion=True))))
+                self.assertFalse(gd._can_fast_decode_router(_make_mlp(router=TopKRouter(score_fn="sqrtsoftplus"))))
+                self.assertFalse(gd._can_fast_decode_router(_make_mlp(cm_topk=6)))
+
+                with patch.dict("os.environ", {"CUDA_DEVICE_MAX_CONNECTIONS": "1"}):
+                    self.assertFalse(gd._cuda_multi_stream_overlap_safe())
+                with patch.dict("os.environ", {"CUDA_DEVICE_MAX_CONNECTIONS": "8"}):
+                    self.assertTrue(gd._cuda_multi_stream_overlap_safe())
+                with patch.dict("os.environ", {}, clear=False):
+                    import os as _os
+                    prev = _os.environ.pop("CUDA_DEVICE_MAX_CONNECTIONS", None)
+                    try:
+                        self.assertTrue(gd._cuda_multi_stream_overlap_safe())
+                    finally:
+                        if prev is not None:
+                            _os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = prev
+
+                # Empty-rank fastpath skips body_graphs and executes ONLY direct DeepEP empty steps.
+                layout = (
+                    LayerLayout(is_kda=True, has_router=False),
+                    LayerLayout(is_kda=False, has_router=True),
+                    LayerLayout(is_kda=True, has_router=True),
+                )
+                segs = plan_piecewise_segments(layout)
+                dec = object.__new__(gd.PiecewiseGraphDecoder)
+                dec.layout = layout
+                dec.is_kda = (True, False, True)
+                dec.has_router = (False, True, True)
+                dec.segments = segs
+                dec.batch_size = 4
+                dec._body_captured = True
+                dec._empty_rank_fastpath = True
+                dec._all_moe_direct_deepep = True
+                dec._moe_layer_indices = (1, 2)
+                dec.cache = types.SimpleNamespace(_mask_dummy=True)
+                dec.layer_caches = [
+                    types.SimpleNamespace(stats={"decode_steps": 0}),
+                    types.SimpleNamespace(stats={"decode_steps": 0}),
+                    types.SimpleNamespace(stats={"decode_steps": 0}),
+                ]
+                dec.logits_buf = "logits_sentinel"
+                body_replays = []
+                dec._body_graphs = {
+                    s.name: types.SimpleNamespace(replay=lambda _n=s.name: body_replays.append(_n))
+                    for s in segs
+                }
+                empty_moe_calls = []
+                dec._run_moe_direct_deepep_empty_step = lambda idx: empty_moe_calls.append(idx)
+
+                out = dec.step([0, 0, 0, 0], active_slots=[])
+                self.assertEqual(out, "logits_sentinel")
+                self.assertEqual(body_replays, [])
+                self.assertEqual(empty_moe_calls, [1, 2])
+                self.assertEqual([c.stats["decode_steps"] for c in dec.layer_caches], [1, 1, 1])
         finally:
             if stub_mods:
                 if saved_gd is not None:
@@ -482,6 +594,125 @@ class TestDirectDeepEPGraphGPU(unittest.TestCase):
         finally:
             ctrl_g.uninstall()
             ctrl_e.uninstall()
+
+
+def _has_cuda_and_triton() -> bool:
+    if not _has_torch() or importlib.util.find_spec("triton") is None:
+        return False
+    import torch
+
+    return torch.cuda.is_available()
+
+
+@unittest.skipUnless(_has_cuda_and_triton(), "requires CUDA + Triton")
+class TestFastMhcAndKdaConvGPU(unittest.TestCase):
+    def test_fast_mhc_proj_rms_row_independence_and_active_rows_zero_bit_diff(self):
+        import torch
+
+        from megatron_kl0.kernels import fast_mhc
+
+        device = torch.device("cuda:0")
+        gen = torch.Generator(device=device).manual_seed(2027)
+        H = 1024
+        D = 4 * H
+        x_big = torch.randn((512, 1, D), dtype=torch.bfloat16, device=device, generator=gen)
+        w = torch.randn((24, D), dtype=torch.bfloat16, device=device, generator=gen) * 0.05
+        scale = torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32, device=device)
+        bias = torch.randn((24,), dtype=torch.float32, device=device, generator=gen) * 0.1
+
+        with patch.dict("os.environ", {"MEGATRON_KL0_FAST_MHC_PROJ": "1"}):
+            in_big, post_big, res_big = fast_mhc.fast_mhc_pre_eval(
+                x_big, w, scale, bias, 4, 1e-6, 1e-3, 20
+            )
+            # Row-independence: M=4 vs M=512 must be 0 bit_diffs!
+            x_small = x_big[:4].contiguous()
+            in_s, post_s, res_s = fast_mhc.fast_mhc_pre_eval(
+                x_small, w, scale, bias, 4, 1e-6, 1e-3, 20
+            )
+            self.assertEqual(int((in_big[:4].view(torch.uint16) != in_s.view(torch.uint16)).sum().item()), 0)
+            self.assertEqual(int((post_big[:4].view(torch.uint32) != post_s.view(torch.uint32)).sum().item()), 0)
+            self.assertEqual(int((res_big[:4].view(torch.uint32) != res_s.view(torch.uint32)).sum().item()), 0)
+
+            # In-place active_rows=4 into 128-row pre-zeroed buffers leaves rows 4..127 zero and matches 0 bit_diffs!
+            out_in = torch.zeros((128, 1, H), dtype=torch.bfloat16, device=device)
+            out_post = torch.zeros((128, 1, 4), dtype=torch.float32, device=device)
+            out_res = torch.zeros((128, 1, 4, 4), dtype=torch.float32, device=device)
+            x_128 = torch.zeros((128, 1, D), dtype=torch.bfloat16, device=device)
+            x_128[:4].copy_(x_small)
+            fast_mhc.fast_mhc_pre_eval_into(
+                x_128, w, scale, bias, 4, 1e-6, 1e-3, 20,
+                out_in, out_post, out_res, active_rows=4,
+            )
+            self.assertEqual(int((out_in[:4].view(torch.uint16) != in_big[:4].view(torch.uint16)).sum().item()), 0)
+            self.assertEqual(int((out_in[4:] != 0).sum().item()), 0)
+
+            # mhc_post active_rows=4 matches full M=512 0 bit_diffs!
+            y_big = torch.randn((512, 1, H), dtype=torch.bfloat16, device=device, generator=gen)
+            post_out_big = fast_mhc.fast_mhc_post_eval(y_big, x_big, post_big, res_big)
+            post_out_buf = torch.zeros((128, 1, D), dtype=torch.bfloat16, device=device)
+            fast_mhc.fast_mhc_post_eval_into(
+                y_big[:4], x_128, out_post, out_res, post_out_buf, active_rows=4
+            )
+            self.assertEqual(
+                int((post_out_buf[:4].view(torch.uint16) != post_out_big[:4].view(torch.uint16)).sum().item()),
+                0,
+            )
+            self.assertEqual(int((post_out_buf[4:] != 0).sum().item()), 0)
+
+    def test_fused_kda_conv_step_w4_matches_fla_zero_bit_diff(self):
+        if importlib.util.find_spec("fla") is None:
+            self.skipTest("requires flash-linear-attention (fla)")
+        import torch
+        from fla.modules.convolution import ShortConvolution
+        from fla.ops.utils import prepare_chunk_indices
+
+        from megatron_kl0.kernels.fast_kda_conv import can_use_fused_kda_conv_w4, fused_kda_conv_step_w4
+
+        device = torch.device("cuda:0")
+        B, H, Dh = 4, 32, 128
+        D = H * Dh
+        torch.manual_seed(1234)
+        for has_bias in (False, True):
+            for activation in ("silu", None):
+                conv = ShortConvolution(D, kernel_size=4, bias=has_bias, activation=activation).to(
+                    device=device, dtype=torch.bfloat16
+                )
+                hist_ref = torch.randn((B, 3, D), dtype=torch.bfloat16, device=device)
+                hist_fast = hist_ref.clone()
+                raw_b = torch.randn((B, D), dtype=torch.bfloat16, device=device)
+
+                self.assertTrue(can_use_fused_kda_conv_w4(conv, raw_b, hist_fast))
+                out_fast = torch.empty((B, H, Dh), dtype=torch.bfloat16, device=device)
+                fused_kda_conv_step_w4(
+                    raw_b,
+                    hist_fast,
+                    conv.weight,
+                    conv.bias,
+                    out_fast,
+                    apply_silu=(activation == "silu"),
+                )
+
+                hi = torch.empty((B, 4, D), dtype=torch.bfloat16, device=device)
+                hi[:, :3].copy_(hist_ref)
+                hi[:, 3].copy_(raw_b)
+                hist_ref.copy_(hi[:, 1:])
+                cu_cpu = torch.arange(0, (B + 1) * 4, 4, dtype=torch.int32)
+                cu_gpu = cu_cpu.to(device)
+                ci = prepare_chunk_indices(cu_gpu, 64, cu_seqlens_cpu=cu_cpu)
+                y_flat, _ = conv(
+                    hi.view(1, B * 4, D),
+                    cu_seqlens=cu_gpu,
+                    cu_seqlens_cpu=cu_cpu,
+                    chunk_indices=ci,
+                )
+                out_ref = y_flat.view(B, 4, D)[:, 3].unflatten(-1, (H, Dh))
+
+                bit_diff = int((out_fast.view(torch.uint16) != out_ref.view(torch.uint16)).sum().item())
+                hist_diff = int((hist_fast.view(torch.uint16) != hist_ref.view(torch.uint16)).sum().item())
+                self.assertEqual(
+                    bit_diff, 0, f"conv mismatch for bias={has_bias}, act={activation}: {bit_diff}"
+                )
+                self.assertEqual(hist_diff, 0)
 
 
 if __name__ == "__main__":

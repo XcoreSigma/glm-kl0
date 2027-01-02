@@ -11,7 +11,45 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from megatron_kl0.config import parse_bool_env
 from megatron_kl0.integrations import glm5
+
+
+@triton.jit
+def _mhc_proj_rms_n4_kernel(
+    x_ptr,          # [M, D] bf16
+    w_ptr,          # [24, D] bf16 or fp32
+    mixes_raw_ptr,  # [M, 24] fp32
+    inv_rms_ptr,    # [M] fp32
+    M,
+    D: tl.constexpr,
+    norm_eps: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    m = tl.program_id(0)
+    c = tl.program_id(1)
+    if m >= M:
+        return
+
+    x_base = m * D
+    acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    if c < 24:
+        w_base = c * D
+        for k0 in range(0, D, BLOCK_K):
+            offs = k0 + tl.arange(0, BLOCK_K)
+            mask = offs < D
+            xv = tl.load(x_ptr + x_base + offs, mask=mask, other=0.0).to(tl.float32)
+            wv = tl.load(w_ptr + w_base + offs, mask=mask, other=0.0).to(tl.float32)
+            acc += xv * wv
+        tl.store(mixes_raw_ptr + m * 24 + c, tl.sum(acc, axis=0))
+    else:
+        for k0 in range(0, D, BLOCK_K):
+            offs = k0 + tl.arange(0, BLOCK_K)
+            mask = offs < D
+            xv = tl.load(x_ptr + x_base + offs, mask=mask, other=0.0).to(tl.float32)
+            acc += xv * xv
+        mean_sq = tl.div_rn(tl.sum(acc, axis=0), float(D))
+        tl.store(inv_rms_ptr + m, tl.math.rsqrt(mean_sq + norm_eps))
 
 
 @triton.jit
@@ -159,39 +197,153 @@ def _fixed_proj(xf: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return torch.cat([F.linear(t, w) for t in xf.split(128)], dim=0)
 
 
+def _can_use_fast_mhc_proj(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (
+        parse_bool_env("MEGATRON_KL0_FAST_MHC_PROJ", True)
+        and x.is_cuda
+        and weight.is_cuda
+        and x.ndim == 3
+        and x.shape[1] == 1
+        and x.dtype == torch.bfloat16
+        and weight.ndim == 2
+        and weight.shape[0] == 24
+        and weight.shape[1] == x.shape[2]
+        and weight.dtype in (torch.bfloat16, torch.float32)
+    )
+
+
+def _compute_mhc_proj_and_rms(
+    x_c: torch.Tensor,
+    weight: torch.Tensor,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``(mixes_raw [M, 24], inv_rms [M])`` in FP32 with strict row-independence."""
+    M = x_c.shape[0]
+    D = x_c.shape[2]
+    if _can_use_fast_mhc_proj(x_c, weight):
+        mixes_raw = torch.empty((M, 24), dtype=torch.float32, device=x_c.device)
+        inv_rms = torch.empty((M,), dtype=torch.float32, device=x_c.device)
+        _mhc_proj_rms_n4_kernel[(M, 25)](
+            x_c,
+            weight.contiguous(),
+            mixes_raw,
+            inv_rms,
+            M,
+            D=D,
+            norm_eps=float(norm_eps),
+            BLOCK_K=1024,
+            num_warps=8,
+        )
+        return mixes_raw, inv_rms
+    xf = x_c.float()
+    mixes_raw = _fixed_proj(xf, weight.float()).contiguous()
+    inv_rms = torch.rsqrt(xf.square().mean(-1) + norm_eps).contiguous()
+    return mixes_raw, inv_rms
+
+
+def fast_mhc_pre_eval_into(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor,
+    n: int,
+    norm_eps: float,
+    eps: float,
+    iterations: int,
+    out_layer_input: torch.Tensor,
+    out_post: torch.Tensor,
+    out_residual: torch.Tensor,
+    *,
+    active_rows: int | None = None,
+) -> None:
+    """In-place bit-exact ``mhc_pre`` writing ``[0:M_eff]`` directly into caller buffers.
+
+    When ``active_rows`` is given (requiring ``MEGATRON_KL0_FAST_MHC_PROJ`` when
+    ``active_rows % 128 != 0``), only the first ``active_rows`` rows are computed and
+    written; rows ``[active_rows:]`` in ``out_layer_input`` remain untouched (caller
+    pre-zeros them once).
+    """
+    assert n == 4 and x.ndim == 3 and x.shape[1] == 1 and x.dtype == torch.bfloat16
+    M_eff = x.shape[0] if active_rows is None else int(active_rows)
+    assert 0 < M_eff <= x.shape[0]
+    H = x.shape[2] // 4
+    x_c = x[:M_eff].contiguous()
+    mixes_raw, inv_rms = _compute_mhc_proj_and_rms(x_c, weight, norm_eps)
+
+    pre = torch.empty((M_eff, 1, 4), dtype=torch.float32, device=x.device)
+    _mhc_sinkhorn_n4_kernel[(M_eff,)](
+        mixes_raw,
+        inv_rms,
+        scale,
+        bias,
+        pre,
+        out_post,
+        out_residual,
+        M_eff,
+        eps=eps,
+        ITERS=iterations,
+    )
+
+    BLOCK_H = 256
+    _mhc_pre_combine_n4_kernel[(M_eff, triton.cdiv(H, BLOCK_H))](
+        x_c, pre, out_layer_input, M_eff, H=H, BLOCK_H=BLOCK_H
+    )
+
+
+def fast_mhc_post_eval_into(
+    y: torch.Tensor,
+    x: torch.Tensor,
+    post: torch.Tensor,
+    residual: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    active_rows: int | None = None,
+) -> None:
+    """In-place bit-exact ``mhc_post`` writing ``[0:M_eff]`` directly into ``out``."""
+    assert post.shape[-1] == 4 and x.ndim == 3 and x.shape[1] == 1 and x.dtype == torch.bfloat16
+    M_eff = x.shape[0] if active_rows is None else int(active_rows)
+    assert 0 < M_eff <= x.shape[0] and M_eff <= y.shape[0]
+    H = y.shape[-1]
+    BLOCK_H = 256
+    _mhc_post_n4_kernel[(M_eff, triton.cdiv(H, BLOCK_H))](
+        y[:M_eff].contiguous(),
+        x[:M_eff].contiguous(),
+        post[:M_eff].contiguous(),
+        residual[:M_eff].contiguous(),
+        out,
+        M_eff,
+        H=H,
+        BLOCK_H=BLOCK_H,
+    )
+
+
 def fast_mhc_pre_eval(x, weight, scale, bias, n, norm_eps, eps, iterations):
     assert n == 4 and x.ndim == 3 and x.shape[1] == 1 and x.dtype == torch.bfloat16
     M = x.shape[0]
     H = x.shape[2] // 4
-    xf = x.float()
-    mixes_raw = _fixed_proj(xf, weight.float()).contiguous()
-    inv_rms = torch.rsqrt(xf.square().mean(-1) + norm_eps).contiguous()
-
-    pre = torch.empty((M, 1, 4), dtype=torch.float32, device=x.device)
     post = torch.empty((M, 1, 4), dtype=torch.float32, device=x.device)
     residual = torch.empty((M, 1, 4, 4), dtype=torch.float32, device=x.device)
-    _mhc_sinkhorn_n4_kernel[(M,)](
-        mixes_raw, inv_rms, scale, bias, pre, post, residual, M, eps=eps, ITERS=iterations
-    )
-
     layer_input = torch.empty((M, 1, H), dtype=x.dtype, device=x.device)
-    BLOCK_H = 256
-    _mhc_pre_combine_n4_kernel[(M, triton.cdiv(H, BLOCK_H))](
-        x.contiguous(), pre, layer_input, M, H=H, BLOCK_H=BLOCK_H
+    fast_mhc_pre_eval_into(
+        x,
+        weight,
+        scale,
+        bias,
+        n,
+        norm_eps,
+        eps,
+        iterations,
+        layer_input,
+        post,
+        residual,
     )
     return layer_input, post, residual
 
 
 def fast_mhc_post_eval(y, x, post, residual):
     assert post.shape[-1] == 4 and x.ndim == 3 and x.shape[1] == 1 and x.dtype == torch.bfloat16
-    M = x.shape[0]
-    H = y.shape[-1]
     out = torch.empty_like(x)
-    BLOCK_H = 256
-    _mhc_post_n4_kernel[(M, triton.cdiv(H, BLOCK_H))](
-        y.contiguous(), x.contiguous(), post.contiguous(), residual.contiguous(), out,
-        M, H=H, BLOCK_H=BLOCK_H,
-    )
+    fast_mhc_post_eval_into(y, x, post, residual, out)
     return out
 
 

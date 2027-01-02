@@ -73,6 +73,7 @@ def _is_transitive_sglang_cache_path(raw: str) -> bool:
 _FINGERPRINT_KERNEL_FILES = (
     "kernels/deepgemm_moe.py",
     "kernels/fast_dsa.py",
+    "kernels/fast_kda_conv.py",
     "kernels/fast_mhc.py",
     "kernels/det_logprob.py",
     "kernels/persistent_bwd.py",

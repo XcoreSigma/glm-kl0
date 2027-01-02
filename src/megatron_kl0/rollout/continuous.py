@@ -674,6 +674,7 @@ def rollout_continuous(
         act_idx_ring_evts = [torch.cuda.Event() for _ in range(16)]
         act_idx_ring_used = [False] * 16
         act_idx_cursor = 0
+        eos_gpu_cache: dict[tuple[int, ...], torch.Tensor] = {}
 
         # Pre-build tiny dummy batch for multi-rank EP lockstep idle prefill rounds.
         idle_packed = prepare_packed_batch(
@@ -936,41 +937,80 @@ def rollout_continuous(
                     chunk_tok_tensors: list[torch.Tensor] = []
                     chunk_lp_tensors: list[torch.Tensor] = []
                     slot_gens = [scheduler.slots[s].generator for s in active_slots] if n_act > 0 else []
-                    for t in range(chunk_steps):
-                        if use_graph:
-                            logits = graph_dec.step(cur_toks, active_slots=active_slots)
-                        else:
-                            dec_tokens[0, :cap_slots].copy_(cur_toks)
-                            logits = m(
-                                input_ids=dec_tokens,
-                                position_ids=None,
-                                attention_mask=None,
-                                labels=None,
-                                packed_seq_params=dec_psp,
-                                loss_mask=dec_mask,
-                            )
 
-                        if n_act > 0:
+                    # Opt D2: GPU-resident EOS alive-slot mask inside K-step chunks (zero D2H sync).
+                    use_gpu_alive = False
+                    eos_gpu = None
+                    alive_view = None
+                    if (
+                        use_graph
+                        and graph_dec is not None
+                        and n_act > 0
+                        and getattr(graph_dec, "_gpu_alive_mask_enabled", False)
+                        and scheduler.has_eos_check_active()
+                    ):
+                        first_eos = scheduler.slots[active_slots[0]].req.eos_token_ids
+                        if first_eos and all(
+                            scheduler.slots[s].req.eos_token_ids == first_eos for s in active_slots
+                        ):
+                            eos_key = tuple(sorted(first_eos))
+                            eos_gpu = eos_gpu_cache.get(eos_key)
+                            if eos_gpu is None:
+                                eos_gpu = torch.tensor(eos_key, dtype=torch.long, device=dev)
+                                eos_gpu_cache[eos_key] = eos_gpu
+                            alive_view = graph_dec.slot_alive_mask_view()
                             if n_act == cap_slots:
-                                rows = logits[0, :cap_slots].float().clone()
+                                alive_view.fill_(True)
                             else:
-                                rows = logits[0, act_idx].float().clone()
+                                alive_view.fill_(False)
+                                alive_view[act_idx] = True
+                            use_gpu_alive = True
 
-                            probs = rows.softmax(-1)
-                            draws = [
-                                torch.multinomial(probs[k : k + 1], 1, generator=slot_gens[k]).reshape(())
-                                for k in range(n_act)
-                            ]
-                            nxt_act = torch.stack(draws)
-                            lp, _ = calc_lp(rows, nxt_act, tp_group, chunk_size=a.log_probs_chunk_size)
-                            lp_flat = lp.reshape(n_act)
-                            tok_chunk[t, :n_act].copy_(nxt_act)
-                            chunk_tok_tensors.append(nxt_act)
-                            chunk_lp_tensors.append(lp_flat)
-                            if n_act == cap_slots:
-                                cur_toks.copy_(nxt_act)
+                    try:
+                        for t in range(chunk_steps):
+                            if use_graph:
+                                logits = graph_dec.step(cur_toks, active_slots=active_slots)
                             else:
-                                cur_toks[act_idx] = nxt_act
+                                dec_tokens[0, :cap_slots].copy_(cur_toks)
+                                logits = m(
+                                    input_ids=dec_tokens,
+                                    position_ids=None,
+                                    attention_mask=None,
+                                    labels=None,
+                                    packed_seq_params=dec_psp,
+                                    loss_mask=dec_mask,
+                                )
+
+                            if n_act > 0:
+                                if n_act == cap_slots:
+                                    rows = logits[0, :cap_slots].float().clone()
+                                else:
+                                    rows = logits[0, act_idx].float().clone()
+
+                                probs = rows.softmax(-1)
+                                draws = [
+                                    torch.multinomial(probs[k : k + 1], 1, generator=slot_gens[k]).reshape(())
+                                    for k in range(n_act)
+                                ]
+                                nxt_act = torch.stack(draws)
+                                lp, _ = calc_lp(rows, nxt_act, tp_group, chunk_size=a.log_probs_chunk_size)
+                                lp_flat = lp.reshape(n_act)
+                                tok_chunk[t, :n_act].copy_(nxt_act)
+                                chunk_tok_tensors.append(nxt_act)
+                                chunk_lp_tensors.append(lp_flat)
+                                if n_act == cap_slots:
+                                    cur_toks.copy_(nxt_act)
+                                else:
+                                    cur_toks[act_idx] = nxt_act
+                                if use_gpu_alive and t + 1 < chunk_steps:
+                                    hit_eos = (nxt_act.unsqueeze(1) == eos_gpu.unsqueeze(0)).any(dim=1)
+                                    if n_act == cap_slots:
+                                        alive_view.logical_and_(~hit_eos)
+                                    else:
+                                        alive_view[act_idx] = alive_view[act_idx] & (~hit_eos)
+                    finally:
+                        if use_gpu_alive and graph_dec is not None:
+                            graph_dec.reset_slot_alive_mask()
 
                     if n_act > 0:
                         chunk_ids = (

@@ -16,6 +16,7 @@ so no graph can ever dereference an evicted cache tensor.
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 
 import torch
 from torch.nn import functional as F
@@ -23,7 +24,7 @@ from torch.nn import functional as F
 from megatron_kl0.config import parse_bool_env
 from megatron_kl0.determinism.tiled import get_raw_forward
 from megatron_kl0.integrations import glm5
-from megatron_kl0.kernels import fast_dsa
+from megatron_kl0.kernels import fast_dsa, fast_kda_conv
 from megatron_kl0.rollout.cache import dsa_cache
 from megatron_kl0.rollout.cache.batched_cache_v2 import BatchedDualRolloutV2, _uniform_cu, _uniform_cu_cpu
 from megatron_kl0.rollout.cache.kda_cache import BLOCK, finish as kda_finish
@@ -134,6 +135,57 @@ def _can_direct_deepep_stream(mlp) -> bool:
     )
 
 
+def _cuda_multi_stream_overlap_safe() -> bool:
+    """Return False when CUDA_DEVICE_MAX_CONNECTIONS=1 forces a single GPU hardware queue.
+
+    With one hardware work queue, concurrent side-stream graph replay cannot overlap with
+    main-stream DeepEP and can introduce false cross-stream dependencies that deadlock
+    intranode NVLink DeepEP dispatch kernels.
+    """
+    return os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "").strip() != "1"
+
+
+def _can_fast_decode_router(mlp) -> bool:
+    """Return True when ``mlp.router`` supports direct active-row top-k routing without dense scatter."""
+    router = getattr(mlp, "router", None)
+    if router is None or type(router).__name__ != "TopKRouter":
+        return False
+    if not callable(getattr(router, "gating", None)):
+        return False
+    td = getattr(mlp, "token_dispatcher", None)
+    cm = getattr(td, "_comm_manager", None) if td is not None else None
+    if cm is None:
+        return False
+    if getattr(router, "topk", None) != getattr(cm, "router_topk", None):
+        return False
+    if getattr(router, "num_experts", None) != getattr(cm, "num_experts", None):
+        return False
+    if getattr(router, "capacity_factor", None) is not None:
+        return False
+    if getattr(router, "enable_expert_tensor_parallelism", False):
+        return False
+    if getattr(router, "input_jitter", None) is not None:
+        return False
+    cfg = getattr(router, "config", None)
+    if cfg is None:
+        return False
+    if getattr(cfg, "moe_expert_capacity_factor", None) is not None:
+        return False
+    if getattr(cfg, "moe_router_padding_for_quantization", False):
+        return False
+    if getattr(cfg, "moe_router_fusion", False):
+        return False
+    if getattr(cfg, "moe_router_force_load_balancing", False):
+        return False
+    if getattr(cfg, "moe_router_score_function", "softmax") not in ("softmax", "sigmoid"):
+        return False
+    try:
+        from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+    except Exception:
+        return False
+    return callable(topk_routing_with_score_function)
+
+
 class _PinnedRing:
     """Bounded pinned-CPU staging ring with per-slot CUDA events for race-free async H2D copies."""
 
@@ -169,6 +221,12 @@ class PiecewiseGraphDecoder:
         graph_moe_static: bool | None = None,
         graph_dsa_mla: bool | None = None,
         direct_deepep_stream: bool | None = None,
+        fast_decode_router: bool | None = None,
+        overlap_shared_experts: bool | None = None,
+        mhc_active_rows: bool | None = None,
+        fused_kda_conv: bool | None = None,
+        empty_rank_fastpath: bool | None = None,
+        gpu_alive_mask: bool | None = None,
     ):
         g5n_attn = glm5.get_glm5_attention_module()
 
@@ -197,6 +255,39 @@ class PiecewiseGraphDecoder:
             if direct_deepep_stream is None
             else bool(direct_deepep_stream)
         )
+        self._fast_decode_router = (
+            parse_bool_env("MEGATRON_KL0_FAST_DECODE_ROUTER", True)
+            if fast_decode_router is None
+            else bool(fast_decode_router)
+        )
+        self._overlap_shared_experts = (
+            (
+                parse_bool_env("MEGATRON_KL0_OVERLAP_SHARED_EXPERTS", True)
+                if overlap_shared_experts is None
+                else bool(overlap_shared_experts)
+            )
+            and _cuda_multi_stream_overlap_safe()
+        )
+        self._mhc_active_rows_flag = (
+            parse_bool_env("MEGATRON_KL0_MHC_ACTIVE_ROWS", True)
+            if mhc_active_rows is None
+            else bool(mhc_active_rows)
+        )
+        self._fused_kda_conv = (
+            parse_bool_env("MEGATRON_KL0_FUSED_KDA_CONV", True)
+            if fused_kda_conv is None
+            else bool(fused_kda_conv)
+        )
+        self._empty_rank_fastpath = (
+            parse_bool_env("MEGATRON_KL0_EMPTY_RANK_FASTPATH", True)
+            if empty_rank_fastpath is None
+            else bool(empty_rank_fastpath)
+        )
+        self._gpu_alive_mask_enabled = (
+            parse_bool_env("MEGATRON_KL0_GPU_ALIVE_MASK", True)
+            if gpu_alive_mask is None
+            else bool(gpu_alive_mask)
+        )
         self._moe_split_graph = tuple(
             bool(self._graph_moe_static and self.has_router[i] and _can_split_moe_graph(self.layers[i].mlp))
             for i in range(len(self.layers))
@@ -209,11 +300,27 @@ class PiecewiseGraphDecoder:
             )
             for i in range(len(self.layers))
         ]
+        self._moe_fast_router = [
+            bool(
+                self._fast_decode_router
+                and self._moe_direct_deepep[i]
+                and _can_fast_decode_router(self.layers[i].mlp)
+            )
+            for i in range(len(self.layers))
+        ]
+        self._moe_se_overlap = [False] * len(self.layers)
+        self._moe_layer_indices = tuple(i for i, has_r in enumerate(self.has_router) if has_r)
+        self._all_moe_direct_deepep = False
         self.dev = next(self.gpt.parameters()).device
         self.dtype = next(self.gpt.parameters()).dtype
         self.body_pool = torch.cuda.graph_pool_handle()
         self.kda_pool = torch.cuda.graph_pool_handle()
+        self.se_pool = torch.cuda.graph_pool_handle()
         self._cap_stream = torch.cuda.Stream(device=self.dev)
+        self._se_stream = torch.cuda.Stream(device=self.dev)
+        self._ev_moe_in_ready = torch.cuda.Event()
+        self._ev_se_done = torch.cuda.Event()
+        self._se_graphs: dict[int, torch.cuda.CUDAGraph] = {}
 
         self.cache = BatchedDualRolloutV2(
             model, batch_size=batch_size, tile=tile, max_seq_len=max_seq_len, mask_dummy=mask_dummy
@@ -231,6 +338,10 @@ class PiecewiseGraphDecoder:
         self.dec_tokens = torch.zeros((1, tile), dtype=torch.long, device=self.dev)
         self.logits_buf = torch.zeros((1, tile, V), dtype=self.dtype, device=self.dev)
         self.h_streams = torch.zeros((tile, 1, hc_mult * H_model), dtype=self.dtype, device=self.dev)
+        self._h_streams_tmp = torch.zeros((tile, 1, hc_mult * H_model), dtype=self.dtype, device=self.dev)
+        self._mhc_layer_in = torch.zeros((tile, 1, H_model), dtype=self.dtype, device=self.dev)
+        self._final_h_pad = torch.zeros((tile, 1, H_model), dtype=self.dtype, device=self.dev)
+        self._use_mhc_active_rows = False
         self.post_a = [torch.zeros((tile, 1, hc_mult), dtype=torch.float32, device=self.dev) for _ in self.layers]
         self.res_a = [torch.zeros((tile, 1, hc_mult, hc_mult), dtype=torch.float32, device=self.dev) for _ in self.layers]
         self.post_f = [torch.zeros((tile, 1, hc_mult), dtype=torch.float32, device=self.dev) for _ in self.layers]
@@ -248,10 +359,17 @@ class PiecewiseGraphDecoder:
         self.moe_tok_probs: dict[int, torch.Tensor] = {}
         self.moe_tok_indices: dict[int, torch.Tensor] = {}
         self._deepep_buf_cache: dict[int, tuple[object, object]] = {}
+        self._empty_moe_x = torch.empty((0, H_model), dtype=self.dtype, device=self.dev)
+        self._empty_moe_idx: dict[int, torch.Tensor] = {}
+        self._empty_moe_probs: dict[int, torch.Tensor] = {}
+        self._slot_alive_mask = torch.ones((batch_size, 1), dtype=torch.bool, device=self.dev)
+        self._neg1_i64 = torch.tensor(-1, dtype=torch.int64, device=self.dev)
+        self._zero_f32 = torch.tensor(0.0, dtype=torch.float32, device=self.dev)
 
         self.kda_x = {}
         self.kda_new = {}
         self.kda_core_out = {}
+        self.kda_z_pad = {}
         for i, L in enumerate(self.layers):
             if self.is_kda[i]:
                 sa = L.self_attention
@@ -265,6 +383,7 @@ class PiecewiseGraphDecoder:
                     torch.zeros((batch_size, H), dtype=self.dtype, device=self.dev),
                 )
                 self.kda_core_out[i] = torch.zeros((1, batch_size, H, Dh), dtype=self.dtype, device=self.dev)
+                self.kda_z_pad[i] = torch.zeros((1, tile, H * Dh), dtype=self.dtype, device=self.dev)
 
         self.dsa_bufs = {}
         self._dsa_zero_attn = {}
@@ -347,13 +466,60 @@ class PiecewiseGraphDecoder:
             db["ix_buf"].fill_(-1)
             db["ix_buf"][:, 0, 0, 0] = 0
         self.moe_out.zero_()
+        self._slot_alive_mask.fill_(True)
         self._dsa_active_mask.fill_(True)
         self._dsa_all_active = True
         self._dsa_mask_key = None
 
+    def reset_slot_alive_mask(self) -> None:
+        """Reset all batch slots to alive (used after chunked decode steps)."""
+        self._slot_alive_mask.fill_(True)
+
+    def slot_alive_mask_view(self) -> torch.Tensor:
+        """Return 1D ``[batch_size]`` boolean view of the GPU-resident alive mask."""
+        return self._slot_alive_mask.view(self.batch_size)
+
+    def _check_mhc_active_rows_eligible(self) -> bool:
+        if not (self._mhc_active_rows_flag and self.cache._mask_dummy and self.batch_size < self.tile):
+            return False
+        if not parse_bool_env("MEGATRON_KL0_FAST_MHC_PROJ", True):
+            return False
+        if self.dev.type != "cuda" or self.dtype != torch.bfloat16:
+            return False
+        if self.layers[0].hf_config.hc_mult != 4:
+            return False
+        try:
+            g5n = glm5.get_glm5_layer_module()
+            from megatron_kl0.kernels import fast_mhc
+
+            return (
+                getattr(g5n, "mhc_pre", None) is fast_mhc.mhc_pre_dispatch
+                and getattr(g5n, "mhc_post", None) is fast_mhc.mhc_post_dispatch
+            )
+        except Exception:
+            return False
+
     def _run_mhc_pre(self, L, kind: str, h_in: torch.Tensor, post_buf: torch.Tensor, res_buf: torch.Tensor):
-        g5n = glm5.get_glm5_layer_module()
         cfg = L.hf_config
+        if self._use_mhc_active_rows:
+            from megatron_kl0.kernels import fast_mhc
+
+            fast_mhc.fast_mhc_pre_eval_into(
+                h_in,
+                getattr(L, f"hc_{kind}_fn"),
+                getattr(L, f"hc_{kind}_scale"),
+                getattr(L, f"hc_{kind}_base"),
+                cfg.hc_mult,
+                cfg.rms_norm_eps,
+                cfg.hc_eps,
+                cfg.hc_sinkhorn_iters,
+                self._mhc_layer_in,
+                post_buf,
+                res_buf,
+                active_rows=self.batch_size,
+            )
+            return self._mhc_layer_in
+        g5n = glm5.get_glm5_layer_module()
         x, post, res = g5n.mhc_pre(
             h_in,
             getattr(L, f"hc_{kind}_fn"),
@@ -368,6 +534,29 @@ class PiecewiseGraphDecoder:
         res_buf.copy_(res)
         return x
 
+    def _run_mhc_post(
+        self,
+        y_out: torch.Tensor,
+        h_in: torch.Tensor,
+        post_buf: torch.Tensor,
+        res_buf: torch.Tensor,
+    ) -> torch.Tensor:
+        if self._use_mhc_active_rows:
+            from megatron_kl0.kernels import fast_mhc
+
+            h_dst = self._h_streams_tmp if (h_in is self.h_streams) else self.h_streams
+            fast_mhc.fast_mhc_post_eval_into(
+                y_out,
+                h_in,
+                post_buf,
+                res_buf,
+                h_dst,
+                active_rows=self.batch_size,
+            )
+            return h_dst
+        g5n = glm5.get_glm5_layer_module()
+        return g5n.mhc_post(y_out, h_in, post_buf, res_buf)
+
     def _kda_pre_ops(self, i: int, x: torch.Tensor):
         c = self.layer_caches[i]
         layer = c.layer
@@ -375,26 +564,40 @@ class PiecewiseGraphDecoder:
         shape = (layer.heads, layer.head_dim)
         x_1th = x.transpose(0, 1)
         self.kda_x[i].copy_(x_1th)
-        cu_conv = _uniform_cu(self.dev, B, 4)
-        cu_conv_cpu = _uniform_cu_cpu(B, 4)
-        ci_conv = _cached_chunk_indices(self.dev, B, 4)
+        cu_conv = None
+        cu_conv_cpu = None
+        ci_conv = None
         q_new, k_new, v_new, g_new, b_new = self.kda_new[i]
         targets = (q_new, k_new, v_new)
         for idx_n, name in enumerate(("q", "k", "v")):
             raw_b = getattr(layer, name + "_proj")(x_1th)[0, :B]
             conv = getattr(layer, name + "_conv1d")
-            hi = c.hist_in[name]
             hp = c.hist_prev[name]
-            hi[:, :3].copy_(hp)
-            hi[:, 3].copy_(raw_b)
-            hp.copy_(hi[:, 1:])
-            y_flat, _ = conv(
-                hi.view(1, B * 4, -1),
-                cu_seqlens=cu_conv,
-                cu_seqlens_cpu=cu_conv_cpu,
-                chunk_indices=ci_conv,
-            )
-            targets[idx_n].copy_(y_flat.view(B, 4, -1)[:, 3].unflatten(-1, shape))
+            if self._fused_kda_conv and fast_kda_conv.can_use_fused_kda_conv_w4(conv, raw_b, hp):
+                fast_kda_conv.fused_kda_conv_step_w4(
+                    raw_b,
+                    hp,
+                    conv.weight,
+                    getattr(conv, "bias", None),
+                    targets[idx_n],
+                    apply_silu=getattr(conv, "activation", None) in ("silu", "swish"),
+                )
+            else:
+                if cu_conv is None:
+                    cu_conv = _uniform_cu(self.dev, B, 4)
+                    cu_conv_cpu = _uniform_cu_cpu(B, 4)
+                    ci_conv = _cached_chunk_indices(self.dev, B, 4)
+                hi = c.hist_in[name]
+                hi[:, :3].copy_(hp)
+                hi[:, 3].copy_(raw_b)
+                hp.copy_(hi[:, 1:])
+                y_flat, _ = conv(
+                    hi.view(1, B * 4, -1),
+                    cu_seqlens=cu_conv,
+                    cu_seqlens_cpu=cu_conv_cpu,
+                    chunk_indices=ci_conv,
+                )
+                targets[idx_n].copy_(y_flat.view(B, 4, -1)[:, 3].unflatten(-1, shape))
         g_new.copy_(layer.f_b_proj(layer.f_a_proj(x_1th))[0, :B].unflatten(-1, shape))
         b_new.copy_(layer.b_proj(x_1th).sigmoid()[0, :B])
 
@@ -402,6 +605,11 @@ class PiecewiseGraphDecoder:
         L0 = self.layers[0]
         h0 = self.gpt.embedding(input_ids=self.dec_tokens, position_ids=None)
         hc = L0.hf_config.hc_mult
+        if self._use_mhc_active_rows:
+            B = self.batch_size
+            h_exp_b = h0[:B].unsqueeze(-2).expand(B, 1, hc, h0.shape[-1]).flatten(-2).contiguous()
+            self.h_streams[:B].copy_(h_exp_b)
+            return
         h_exp = h0.unsqueeze(-2).expand(*h0.shape[:-1], hc, h0.shape[-1]).flatten(-2).contiguous()
         self.h_streams.copy_(h_exp)
 
@@ -415,16 +623,24 @@ class PiecewiseGraphDecoder:
             self._dsa_pre_ops(i, x)
 
     def _op_kda_post(self, i: int) -> torch.Tensor:
-        g5n = glm5.get_glm5_layer_module()
         c = self.layer_caches[i]
+        layer = c.layer
         B = self.batch_size
-        out = kda_finish(c.layer, self.kda_x[i], self.kda_core_out[i])
-        if B < self.tile:
-            out = F.pad(out, (0, 0, 0, 0, 0, self.tile - B))
-        return g5n.mhc_post(out, self.h_streams, self.post_a[i], self.res_a[i])
+        if B < self.tile and i in self.kda_z_pad:
+            gate_b = layer.g_b_proj(layer.g_a_proj(self.kda_x[i]))[:, :B].reshape(
+                B * layer.heads, layer.head_dim
+            )
+            z_b = layer.o_norm(self.kda_core_out[i].reshape(B * layer.heads, layer.head_dim), gate_b)
+            self.kda_z_pad[i][0, :B].copy_(z_b.view(B, layer.heads * layer.head_dim))
+            out_b = layer.o_proj(self.kda_z_pad[i])[:, :B].transpose(0, 1).contiguous()
+        else:
+            out_b = kda_finish(layer, self.kda_x[i], self.kda_core_out[i])
+        if self._use_mhc_active_rows:
+            return self._run_mhc_post(out_b, self.h_streams, self.post_a[i], self.res_a[i])
+        out = out_b if B == self.tile else F.pad(out_b, (0, 0, 0, 0, 0, self.tile - B))
+        return self._run_mhc_post(out, self.h_streams, self.post_a[i], self.res_a[i])
 
     def _op_dsa_post(self, i: int) -> torch.Tensor:
-        g5n = glm5.get_glm5_layer_module()
         ci = self.layer_caches[i]
         db = self.dsa_bufs[i]
         B = self.batch_size
@@ -435,18 +651,20 @@ class PiecewiseGraphDecoder:
             )
         value = torch.bmm(ci._attn_out.transpose(0, 1), db["wv"].transpose(1, 2)).transpose(0, 1)
         out_b = ci.layer.o_proj(value.flatten(1))[:B]
+        if self._use_mhc_active_rows:
+            return self._run_mhc_post(out_b.unsqueeze(1), self.h_streams, self.post_a[i], self.res_a[i])
         out = out_b if B == self.tile else F.pad(out_b, (0, 0, 0, self.tile - B))
-        return g5n.mhc_post(out.unsqueeze(1), self.h_streams, self.post_a[i], self.res_a[i])
+        return self._run_mhc_post(out.unsqueeze(1), self.h_streams, self.post_a[i], self.res_a[i])
 
     def _op_dense_mlp(self, i: int, h: torch.Tensor) -> torch.Tensor:
-        g5n = glm5.get_glm5_layer_module()
         Li = self.layers[i]
         x_f = self._run_mhc_pre(Li, "ffn", h, self.post_f[i], self.res_f[i])
         x_f = Li.pre_mlp_layernorm(x_f)
         out_f, bias_f = Li.mlp(x_f)
         if bias_f is not None:
             out_f = out_f + bias_f
-        return g5n.mhc_post(out_f, h, self.post_f[i], self.res_f[i])
+        y_in = out_f[: self.batch_size] if self._use_mhc_active_rows else out_f
+        return self._run_mhc_post(y_in, h, self.post_f[i], self.res_f[i])
 
     def _is_moe_split(self, i: int) -> bool:
         flags = getattr(self, "_moe_split_graph", None)
@@ -455,6 +673,46 @@ class PiecewiseGraphDecoder:
     def _is_moe_direct_deepep(self, i: int) -> bool:
         flags = getattr(self, "_moe_direct_deepep", None)
         return bool(flags and i < len(flags) and flags[i])
+
+    def _is_moe_fast_router(self, i: int) -> bool:
+        flags = getattr(self, "_moe_fast_router", None)
+        return bool(flags and i < len(flags) and flags[i])
+
+    def _is_moe_se_overlap(self, i: int) -> bool:
+        flags = getattr(self, "_moe_se_overlap", None)
+        return bool(flags and i < len(flags) and flags[i])
+
+    @staticmethod
+    def _fast_decode_route(mlp, moe_in: torch.Tensor, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Direct active-row TopK routing keeping 128-row tiled gating while skipping dense scatter."""
+        from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+
+        router = mlp.router
+        cfg = router.config
+        logits = router.gating(moe_in)
+        logits_b = logits.view(-1, router.num_experts)[:rows]
+        expert_bias = (
+            getattr(router, "expert_bias", None)
+            if getattr(router, "enable_expert_bias", False)
+            else None
+        )
+        tok_probs, tok_indices = topk_routing_with_score_function(
+            logits_b,
+            router.topk,
+            use_pre_softmax=getattr(cfg, "moe_router_pre_softmax", False),
+            num_groups=getattr(cfg, "moe_router_num_groups", None),
+            group_topk=getattr(cfg, "moe_router_group_topk", None),
+            scaling_factor=getattr(cfg, "moe_router_topk_scaling_factor", None),
+            score_function=getattr(cfg, "moe_router_score_function", "softmax"),
+            expert_bias=expert_bias,
+            fused=False,
+            dense_output=True,
+        )
+        if tok_probs.dtype != torch.float32:
+            tok_probs = tok_probs.float()
+        if tok_indices.dtype != torch.int64:
+            tok_indices = tok_indices.to(torch.int64)
+        return tok_probs, tok_indices
 
     @staticmethod
     def _extract_deepep_routing_metadata(
@@ -484,77 +742,110 @@ class PiecewiseGraphDecoder:
         self.moe_in.copy_(Li.pre_mlp_layernorm(x_f))
         if self._is_moe_split(i):
             mlp = Li.mlp
-            shared_out = mlp.shared_experts_compute(self.moe_in)
-            if shared_out is not None:
-                self.moe_shared_out[i].copy_(shared_out)
-            probs, routing_map = mlp.route(self.moe_in)
+            if not self._is_moe_se_overlap(i):
+                shared_out = mlp.shared_experts_compute(self.moe_in)
+                if shared_out is not None:
+                    if self._use_mhc_active_rows:
+                        self.moe_shared_out[i][: self.batch_size].copy_(shared_out[: self.batch_size])
+                    else:
+                        self.moe_shared_out[i].copy_(shared_out)
             if self._is_moe_direct_deepep(i):
-                cm = mlp.token_dispatcher._comm_manager
-                tok_probs, tok_indices = self._extract_deepep_routing_metadata(
-                    probs, routing_map, self._moe_meta_rows, cm.router_topk
-                )
+                if self._is_moe_fast_router(i):
+                    tok_probs, tok_indices = self._fast_decode_route(mlp, self.moe_in, self._moe_meta_rows)
+                else:
+                    probs, routing_map = mlp.route(self.moe_in)
+                    cm = mlp.token_dispatcher._comm_manager
+                    tok_probs, tok_indices = self._extract_deepep_routing_metadata(
+                        probs, routing_map, self._moe_meta_rows, cm.router_topk
+                    )
+                if self._gpu_alive_mask_enabled and self.cache._mask_dummy:
+                    tok_indices = torch.where(self._slot_alive_mask, tok_indices, self._neg1_i64)
+                    tok_probs = torch.where(self._slot_alive_mask, tok_probs, self._zero_f32)
                 self.moe_tok_probs[i].copy_(tok_probs)
                 self.moe_tok_indices[i].copy_(tok_indices)
             else:
+                probs, routing_map = mlp.route(self.moe_in)
                 self.moe_probs[i].copy_(probs)
                 self.moe_routing_map[i].copy_(routing_map)
 
     def _op_moe_post(self, i: int) -> torch.Tensor:
-        g5n = glm5.get_glm5_layer_module()
+        if self._use_mhc_active_rows:
+            B = self.batch_size
+            out = self.moe_out[:B]
+            if self._is_moe_split(i):
+                shared_buf = self.moe_shared_out.get(i)
+                if shared_buf is not None:
+                    out = out + shared_buf[:B]
+            return self._run_mhc_post(out, self.h_streams, self.post_f[i], self.res_f[i])
         out = self.moe_out
         if self._is_moe_split(i):
             shared_buf = self.moe_shared_out.get(i)
             if shared_buf is not None:
                 out = out + shared_buf
-        return g5n.mhc_post(out, self.h_streams, self.post_f[i], self.res_f[i])
+        return self._run_mhc_post(out, self.h_streams, self.post_f[i], self.res_f[i])
 
     def _op_final_head(self, last_i: int, h: torch.Tensor):
         L_last = self.layers[last_i]
-        h = h.unflatten(-1, (L_last.hf_config.hc_mult, -1)).float().mean(-2).to(h.dtype)
-        h = self.gpt.decoder.final_layernorm(h)
+        B = self.batch_size
+        if self._use_mhc_active_rows:
+            self._final_h_pad[:B].copy_(
+                h[:B].unflatten(-1, (L_last.hf_config.hc_mult, -1)).float().mean(-2).to(h.dtype)
+            )
+            h_norm = self.gpt.decoder.final_layernorm(self._final_h_pad)
+        else:
+            h_mean = h.unflatten(-1, (L_last.hf_config.hc_mult, -1)).float().mean(-2).to(h.dtype)
+            h_norm = self.gpt.decoder.final_layernorm(h_mean)
         out_fn = get_raw_forward(self.gpt.output_layer)
-        logits, _ = out_fn(h)
-        self.logits_buf.copy_(logits.transpose(0, 1))
+        logits, _ = out_fn(h_norm)
+        self.logits_buf[0, :B].copy_(logits[:B, 0])
 
     def _exec_segment(self, seg: glm5.BodySegment):
         h = self.h_streams
         h_dirty = False
+        B = self.batch_size
+
+        use_active_mhc = bool(getattr(self, "_use_mhc_active_rows", False))
+
+        def _commit_h():
+            nonlocal h, h_dirty
+            if h_dirty:
+                if h is not self.h_streams:
+                    if use_active_mhc:
+                        self.h_streams[:B].copy_(h[:B])
+                    else:
+                        self.h_streams.copy_(h)
+                h = self.h_streams
+                h_dirty = False
+
         for op, idx in seg.ops:
             if op == "embed_expand":
                 self._op_embed_expand()
                 h = self.h_streams
                 h_dirty = False
             elif op == "attn_pre":
-                if h_dirty:
-                    self.h_streams.copy_(h)
-                    h = self.h_streams
-                    h_dirty = False
+                _commit_h()
                 self._op_attn_pre(idx)
             elif op == "kda_post":
                 h = self._op_kda_post(idx)
-                h_dirty = True
+                h_dirty = h is not self.h_streams
             elif op == "dsa_post":
                 h = self._op_dsa_post(idx)
-                h_dirty = True
+                h_dirty = h is not self.h_streams
             elif op == "dense_mlp":
                 h = self._op_dense_mlp(idx, h)
-                h_dirty = True
+                h_dirty = h is not self.h_streams
             elif op == "moe_pre":
-                if h_dirty:
-                    self.h_streams.copy_(h)
-                    h = self.h_streams
-                    h_dirty = False
+                _commit_h()
                 self._op_moe_pre(idx)
             elif op == "moe_post":
                 h = self._op_moe_post(idx)
-                h_dirty = True
+                h_dirty = h is not self.h_streams
             elif op == "final_head":
                 self._op_final_head(idx, h)
                 h_dirty = False
             else:
                 raise ValueError(f"Unknown body graph op: {op!r}")
-        if h_dirty:
-            self.h_streams.copy_(h)
+        _commit_h()
 
     def _dsa_pre_ops(self, i: int, x: torch.Tensor):
         c = self.layer_caches[i]
@@ -572,6 +863,7 @@ class PiecewiseGraphDecoder:
     def _ensure_moe_split_buffers(self):
         flags = getattr(self, "_moe_split_graph", None)
         if not flags:
+            self._all_moe_direct_deepep = all(self._is_moe_direct_deepep(i) for i in self._moe_layer_indices)
             return
         tok_probs_map = getattr(self, "moe_tok_probs", None)
         for i, split in enumerate(flags):
@@ -592,14 +884,21 @@ class PiecewiseGraphDecoder:
                     )
                     self.moe_tok_probs[i] = torch.zeros_like(tok_probs)
                     self.moe_tok_indices[i] = torch.zeros_like(tok_indices)
+                    self._empty_moe_idx[i] = torch.empty((0, cm.router_topk), dtype=torch.int64, device=self.dev)
+                    self._empty_moe_probs[i] = torch.empty((0, cm.router_topk), dtype=torch.float32, device=self.dev)
+                    if self._overlap_shared_experts and self.moe_shared_out[i] is not None:
+                        self._moe_se_overlap[i] = True
                     continue
                 self._moe_direct_deepep[i] = False
+                self._moe_fast_router[i] = False
             self.moe_probs[i] = torch.zeros_like(probs)
             self.moe_routing_map[i] = torch.zeros_like(routing_map)
+        self._all_moe_direct_deepep = all(self._is_moe_direct_deepep(i) for i in self._moe_layer_indices)
 
     def _capture_body_graphs(self):
         if self._body_captured:
             return
+        self._use_mhc_active_rows = self._check_mhc_active_rows_eligible()
         self._ensure_moe_split_buffers()
         hist_bak = {
             i: {n: self.layer_caches[i].hist_prev[n].clone() for n in ("q", "k", "v")}
@@ -613,6 +912,17 @@ class PiecewiseGraphDecoder:
                 self.body_pool,
                 self._cap_stream,
             )
+
+        for i in range(len(self.layers)):
+            if self._is_moe_se_overlap(i):
+                def _run_se(_i=i):
+                    out_se = self.layers[_i].mlp.shared_experts_compute(self.moe_in)
+                    if self._use_mhc_active_rows:
+                        self.moe_shared_out[_i][: self.batch_size].copy_(out_se[: self.batch_size])
+                    else:
+                        self.moe_shared_out[_i].copy_(out_se)
+
+                self._se_graphs[i] = _capture_graph(_run_se, self.se_pool, self._se_stream)
 
         for i, d in hist_bak.items():
             for n, t in d.items():
@@ -1262,6 +1572,104 @@ class PiecewiseGraphDecoder:
             if not empty_active:
                 self.moe_out_b.index_copy_(0, act_idx, comb_x)
 
+    def _run_moe_direct_deepep_empty_step(self, i: int) -> None:
+        """Execute 0-row DeepEP dispatch -> local experts -> combine for an empty EP rank."""
+        mlp = self.layers[i].mlp
+        td = mlp.token_dispatcher
+        cm = td._comm_manager
+        x_act = self._empty_moe_x
+        idx_act = self._empty_moe_idx[i]
+        probs_act = self._empty_moe_probs[i]
+
+        buf = self._get_cached_deepep_buffer(i, cm.group, x_act)
+        (
+            num_tokens_per_rank,
+            num_tokens_per_rdma_rank,
+            num_tokens_per_expert,
+            is_token_in_rank,
+            _,
+        ) = buf.get_dispatch_layout(
+            idx_act,
+            cm.num_experts,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        )
+        (
+            recv_x,
+            recv_idx,
+            recv_probs,
+            num_recv_list,
+            handle,
+            _,
+        ) = buf.dispatch(
+            x_act,
+            topk_idx=idx_act,
+            topk_weights=probs_act,
+            num_tokens_per_rank=num_tokens_per_rank,
+            num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
+            is_token_in_rank=is_token_in_rank,
+            num_tokens_per_expert=num_tokens_per_expert,
+            previous_event=None,
+            async_finish=False,
+            allocate_on_comm_stream=False,
+        )
+        obs_counts = getattr(td, "_megatron_kl0_obs_counts", None)
+        if obs_counts is not None:
+            obs_counts["eval.token_dispatch"] += 1
+
+        out_m = None
+        experts = getattr(mlp, "experts", None)
+        dg_ctrl = getattr(experts, "_megatron_kl0_deepgemm_ctrl", None) if experts is not None else None
+        if dg_ctrl is not None:
+            direct_fn = getattr(dg_ctrl, "try_run_direct_deepep_masked_eval_direct", None)
+            if callable(direct_fn):
+                out_m = direct_fn(
+                    mlp,
+                    recv_x,
+                    recv_idx,
+                    recv_probs,
+                    num_recv_list,
+                    allow_alias_output=True,
+                )
+            else:
+                cm.dispatched_indices = recv_idx
+                cm.dispatched_probs = recv_probs
+                cm.tokens_per_expert = num_recv_list
+                try:
+                    out_m = dg_ctrl.try_run_direct_deepep_masked_eval(mlp, recv_x)
+                finally:
+                    cm.dispatched_indices = None
+                    cm.dispatched_probs = None
+                    cm.tokens_per_expert = None
+
+        if out_m is None:
+            cm.token_probs = probs_act
+            cm.dispatched_indices = recv_idx
+            cm.dispatched_probs = recv_probs
+            cm.tokens_per_expert = torch.tensor(num_recv_list)
+            try:
+                out_m, bias_m = mlp.routed_experts_compute(recv_x, probs_act)
+                if bias_m is not None:
+                    raise RuntimeError(
+                        f"Unexpected non-None mlp_bias in split MoE path: {type(bias_m).__name__}"
+                    )
+            finally:
+                cm.dispatched_indices = None
+                cm.dispatched_probs = None
+                cm.tokens_per_expert = None
+                cm.token_probs = None
+
+        buf.combine(
+            out_m,
+            handle=handle,
+            async_finish=False,
+            previous_event=None,
+            allocate_on_comm_stream=False,
+        )
+        if obs_counts is not None:
+            obs_counts["eval.token_combine"] += 1
+
     def step(self, cur_toks: torch.Tensor, active_slots: list[int] | None = None) -> torch.Tensor:
         """Execute one full N-layer graphed decode step for ``cur_toks: [B]`` -> ``logits [1, tile, V]``.
 
@@ -1272,6 +1680,19 @@ class PiecewiseGraphDecoder:
         if not self._body_captured:
             self._ensure_cache_buffers_for_capture()
             self._capture_body_graphs()
+
+        if (
+            getattr(self, "_empty_rank_fastpath", False)
+            and active_slots is not None
+            and len(active_slots) == 0
+            and getattr(getattr(self, "cache", None), "_mask_dummy", False)
+            and getattr(self, "_all_moe_direct_deepep", False)
+        ):
+            for i in self._moe_layer_indices:
+                self._run_moe_direct_deepep_empty_step(i)
+            for c in self.layer_caches:
+                c.stats["decode_steps"] += 1
+            return self.logits_buf
 
         c0 = self._first_kda_cache
         B = self.batch_size
@@ -1306,7 +1727,17 @@ class PiecewiseGraphDecoder:
                     self._run_dsa_attend_eager(idx, active_slots)
                 elif kind == "moe_mlp":
                     if self._is_moe_direct_deepep(idx):
-                        self._run_moe_direct_deepep_step(idx, active_slots)
+                        if self._is_moe_se_overlap(idx):
+                            main_stream = torch.cuda.current_stream(self.dev)
+                            self._ev_moe_in_ready.record(main_stream)
+                            self._se_stream.wait_event(self._ev_moe_in_ready)
+                            with torch.cuda.stream(self._se_stream):
+                                self._se_graphs[idx].replay()
+                            self._ev_se_done.record(self._se_stream)
+                            self._run_moe_direct_deepep_step(idx, active_slots)
+                            main_stream.wait_event(self._ev_se_done)
+                        else:
+                            self._run_moe_direct_deepep_step(idx, active_slots)
                     elif self._is_moe_split(idx):
                         mlp = self.layers[idx].mlp
                         hs, probs = mlp.preprocess(
@@ -1380,7 +1811,7 @@ class _GraphRolloutContext:
         self.cache._orig_routes.clear()
 
 
-_GRAPH_DECODER_CACHE: dict[tuple[int, int, int, int, bool | None, bool, bool, bool], PiecewiseGraphDecoder] = {}
+_GRAPH_DECODER_CACHE: dict[tuple, PiecewiseGraphDecoder] = {}
 
 
 def clear_graph_decoder_cache(model=None) -> int:
@@ -1406,6 +1837,12 @@ def get_graph_decoder(
     graph_moe_static: bool | None = None,
     graph_dsa_mla: bool | None = None,
     direct_deepep_stream: bool | None = None,
+    fast_decode_router: bool | None = None,
+    overlap_shared_experts: bool | None = None,
+    mhc_active_rows: bool | None = None,
+    fused_kda_conv: bool | None = None,
+    empty_rank_fastpath: bool | None = None,
+    gpu_alive_mask: bool | None = None,
 ) -> PiecewiseGraphDecoder:
     cap = max(4096, (max_seq_len + 1023) // 1024 * 1024)
     split_flag = (
@@ -1423,7 +1860,54 @@ def get_graph_decoder(
         if direct_deepep_stream is None
         else bool(direct_deepep_stream)
     )
-    key = (id(model), batch_size, tile, cap, mask_dummy, split_flag, dsa_mla_flag, direct_deepep_flag)
+    fast_router_flag = (
+        parse_bool_env("MEGATRON_KL0_FAST_DECODE_ROUTER", True)
+        if fast_decode_router is None
+        else bool(fast_decode_router)
+    )
+    overlap_se_flag = (
+        parse_bool_env("MEGATRON_KL0_OVERLAP_SHARED_EXPERTS", True)
+        if overlap_shared_experts is None
+        else bool(overlap_shared_experts)
+    )
+    mhc_active_flag = (
+        parse_bool_env("MEGATRON_KL0_MHC_ACTIVE_ROWS", True)
+        if mhc_active_rows is None
+        else bool(mhc_active_rows)
+    )
+    fast_mhc_proj_flag = parse_bool_env("MEGATRON_KL0_FAST_MHC_PROJ", True)
+    fused_conv_flag = (
+        parse_bool_env("MEGATRON_KL0_FUSED_KDA_CONV", True)
+        if fused_kda_conv is None
+        else bool(fused_kda_conv)
+    )
+    empty_rank_flag = (
+        parse_bool_env("MEGATRON_KL0_EMPTY_RANK_FASTPATH", True)
+        if empty_rank_fastpath is None
+        else bool(empty_rank_fastpath)
+    )
+    gpu_alive_flag = (
+        parse_bool_env("MEGATRON_KL0_GPU_ALIVE_MASK", True)
+        if gpu_alive_mask is None
+        else bool(gpu_alive_mask)
+    )
+    key = (
+        id(model),
+        batch_size,
+        tile,
+        cap,
+        mask_dummy,
+        split_flag,
+        dsa_mla_flag,
+        direct_deepep_flag,
+        fast_router_flag,
+        overlap_se_flag,
+        mhc_active_flag,
+        fast_mhc_proj_flag,
+        fused_conv_flag,
+        empty_rank_flag,
+        gpu_alive_flag,
+    )
     dec = _GRAPH_DECODER_CACHE.get(key)
     if dec is None:
         dec = PiecewiseGraphDecoder(
@@ -1435,6 +1919,12 @@ def get_graph_decoder(
             graph_moe_static=split_flag,
             graph_dsa_mla=dsa_mla_flag,
             direct_deepep_stream=direct_deepep_flag,
+            fast_decode_router=fast_router_flag,
+            overlap_shared_experts=overlap_se_flag,
+            mhc_active_rows=mhc_active_flag,
+            fused_kda_conv=fused_conv_flag,
+            empty_rank_fastpath=empty_rank_flag,
+            gpu_alive_mask=gpu_alive_flag,
         )
         _GRAPH_DECODER_CACHE[key] = dec
     return dec
